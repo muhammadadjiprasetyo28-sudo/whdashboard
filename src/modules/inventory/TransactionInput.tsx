@@ -4,7 +4,9 @@ import type { Transaction, Product, Locator } from '../../shared/types';
 import { logStockActivity } from '../../shared/services/firebase';
 import { Loader2, Plus, Search, Package, MapPin, Calendar, FileText, ArrowDownRight, ArrowUpRight, CheckCircle2, Trash2, X, Download } from 'lucide-react';
 import { getParsedDateValue, displayTanggalIndonesian, parseToIsoDate } from '../../lib/dateUtils';
+import { parseBranchQuantity, formatMtsQuantity, formatMtsExcelNumber } from '../../lib/numberUtils';
 export { getParsedDateValue, displayTanggalIndonesian, parseToIsoDate };
+
 
 interface Props {
   spreadsheetId: string;
@@ -414,8 +416,9 @@ function TransactionInput({ spreadsheetId, sheetName, title, description, isRead
           return {
             tanggal: String(r[0] || '').trim(),
             namaBahan: rawNama,
-            kuantitas: parseFloat(String(r[2] || '0').replace(',', '.')) || 0,
+            kuantitas: parseBranchQuantity(r[2]),
             uom: String(r[3] || '').trim(),
+
             tipe: String(r[4] || '').trim().toUpperCase() as 'IN'|'OUT'|'AWAL',
             locator: String(r[5] || '').trim(),
             locatorTo: String(r[6] || '').trim(),
@@ -605,8 +608,9 @@ function TransactionInput({ spreadsheetId, sheetName, title, description, isRead
       "Tanggal": t.tanggal,
       "Kode Produk": t.kodeProduk,
       "Nama Bahan": t.namaBahan,
-      "Kuantitas": t.kuantitas,
+      "Kuantitas": formatMtsExcelNumber(t.kuantitas),
       "UOM": t.uom,
+
       "I/O/A": t.tipeIOA || t.tipe,
       "Locator Asal": t.locator,
       "Locator Tujuan": t.locatorTo || "-",

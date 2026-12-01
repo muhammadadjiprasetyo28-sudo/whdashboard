@@ -91,5 +91,50 @@ service cloud.firestore {
         && (!('satuan' in incoming()) || (incoming().satuan is string && incoming().satuan.size() <= 50));
       allow delete: if isValidId(pCode);
     }
+
+    // 8. Email Automation Settings (10:00 WIB Discrepancy Scheduler)
+    match /email_automation_settings/{settingId} {
+      allow read: if isValidId(settingId);
+      allow create, update: if isValidId(settingId)
+        && incoming().enabled is bool
+        && incoming().sendTime is string && incoming().sendTime.size() <= 10
+        && incoming().timezone is string && incoming().timezone.size() <= 50
+        && incoming().rules is list && incoming().rules.size() <= 50
+        && incoming().updatedAt is number;
+      allow delete: if false;
+    }
+
+    // 9. Email Delivery Logs (Immutable Gmail dispatch trail)
+    match /email_delivery_logs/{logId} {
+      allow read: if isValidId(logId);
+      allow create: if isValidId(logId)
+        && incoming().ruleId is string && incoming().ruleId.size() <= 100
+        && incoming().ruleLabel is string && incoming().ruleLabel.size() <= 150
+        && incoming().scopeType in ['branch', 'category']
+        && incoming().targetScope is string && incoming().targetScope.size() <= 100
+        && incoming().recipients is list && incoming().recipients.size() <= 20
+        && incoming().discrepancyCount is number
+        && incoming().status in ['sent', 'skipped', 'error']
+        && incoming().triggerType in ['auto_10am', 'manual']
+        && incoming().timestamp is number;
+      allow update, delete: if false;
+    }
+
+    // 10. Raw Material Warehouse Capacities (Jakarta, Karawang, Semarang)
+    match /rm_warehouse_capacities/{capacityId} {
+      allow read: if isValidId(capacityId);
+      allow create, update: if isValidId(capacityId)
+        && incoming().id is string && incoming().id == capacityId
+        && incoming().branch in ['Jakarta', 'Karawang', 'Semarang']
+        && incoming().warehouseCode in ['A1', 'A2', 'B1', 'B2', 'E2']
+        && incoming().warehouseName is string && incoming().warehouseName.size() > 0 && incoming().warehouseName.size() <= 50
+        && incoming().capacity is number && incoming().capacity >= 0 && incoming().capacity <= 1000000000
+        && incoming().unit in ['Kg', 'Ton', 'Qty']
+        && (!('notes' in incoming()) || (incoming().notes is string && incoming().notes.size() <= 300))
+        && incoming().updatedAt is number
+        && incoming().updatedBy is string && incoming().updatedBy.size() > 0 && incoming().updatedBy.size() <= 100
+        && incoming().updatedByRole in ['SUPER_ADMIN', 'HQ'];
+      allow delete: if false;
+    }
   }
 }

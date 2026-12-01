@@ -14,6 +14,7 @@ export interface ToastItem {
 interface ToastContextValue {
   toasts: ToastItem[];
   addToast: (toast: Omit<ToastItem, 'id'>) => void;
+  showToast: (message: string, type?: ToastType, title?: string) => void;
   removeToast: (id: string) => void;
   success: (message: string, title?: string) => void;
   warning: (message: string, title?: string) => void;
@@ -43,6 +44,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, [removeToast]);
 
+  const showToast = useCallback((message: string, type: ToastType = 'info', title?: string) => {
+    addToast({ type, message, title });
+  }, [addToast]);
+
   const success = useCallback((message: string, title?: string) => {
     addToast({ type: 'success', message, title });
   }, [addToast]);
@@ -60,7 +65,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, [addToast]);
 
   return (
-    <ToastContext.Provider value={{ toasts, addToast, removeToast, success, warning, error, info }}>
+    <ToastContext.Provider value={{ toasts, addToast, showToast, removeToast, success, warning, error, info }}>
       {children}
       {/* Toast Notification Container in Top-Right */}
       <aside aria-label="Notifikasi sistem" className="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none">

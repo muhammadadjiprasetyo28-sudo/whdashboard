@@ -1,4 +1,4 @@
-import { useState, lazy, Suspense, memo, useMemo, useEffect } from 'react';
+import { useState, lazy, Suspense, memo, useMemo, useEffect, useRef } from 'react';
 import {
   LogOut,
   Package,
@@ -27,11 +27,27 @@ import {
   CheckCircle2,
   Layers,
   Sparkles,
+  Mail,
+  Warehouse,
 } from 'lucide-react';
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 import { AREAS } from '../config/areas';
 import type { UserSession } from '../config/permissions';
+import { canAccessWarehouseCapacity } from '../config/warehouseCapacity';
+import type { EmailAutomationSettings } from '../config/emailRecipients';
+import {
+  computeAllBranchDiscrepancies,
+  dispatchEmailRules,
+  getJakartaNow,
+  getLocalEmailAutomationSettings,
+  loadEmailAutomationSettings,
+  parseTimeToMinutes,
+  saveEmailAutomationSettings,
+  type CompiledDiscrepancyDataset,
+} from '../lib/emailAutomationService';
+import { getGmailAccessToken, getGmailAuthStatus, initGmailAuth } from '../lib/gmail';
+import { useToast } from './ui/Toast';
 import { MonogramLogo, MonogramBrand } from './ui/MonogramLogo';
 
 const MasterProduk = lazy(() => import('./MasterProduk'));
@@ -41,12 +57,14 @@ const StockOverview = lazy(() => import('./StockOverview'));
 const PencocokanData = lazy(() => import('./PencocokanData'));
 const MtsData = lazy(() => import('./MtsData'));
 const WhatsAppConsole = lazy(() => import('../modules/whatsapp/WhatsAppConsole'));
+const EmailAutomationConsole = lazy(() => import('../modules/email/EmailAutomationConsole'));
 const AkurasiStock = lazy(() => import('./AkurasiStock'));
 const Pengepokan = lazy(() => import('./Pengepokan'));
 const CekStock = lazy(() => import('./CekStock'));
 const DoiMp = lazy(() => import('./DoiMp'));
 const UnpostedDokumen = lazy(() => import('../modules/inventory/UnpostedDokumen'));
 const StockActivityLogView = lazy(() => import('../modules/inventory/StockActivityLogView'));
+const KapasitasGudangRM = lazy(() => import('../modules/inventory/KapasitasGudangRM'));
 
 function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -76,11 +94,13 @@ type TabKey =
   | 'input_supplies'
   | 'mts'
   | 'whatsapp'
+  | 'email_automation'
   | 'akurasi'
   | 'pengepokan'
   | 'cek_stock'
   | 'doi_mp'
-  | 'unposted';
+  | 'unposted'
+  | 'kapasitas_rm';
 
 const Dashboard = memo(function Dashboard({
   spreadsheetId: propSpreadsheetId,
@@ -158,24 +178,119 @@ const Dashboard = memo(function Dashboard({
   const isHelper = usernameLower === 'helper';
 
   const isSuperAdmin = userRole === 'ALL' || usernameLower === 'admin' || isAdminA5;
+  const isStrictSuperAdmin = session ? session.role === 'SUPER_ADMIN' : usernameLower === 'admin';
   const isHQ = userRole === 'HQ' || userRole === 'All Cabang' || usernameLower === 'hq' || usernameLower === 'admin_hq';
   const isSuperAdminOrHq = (isSuperAdmin || isHQ) && !isPetugasA5 && !isHelper;
   const isMP = usernameLower === 'mp';
 
+  const { showToast } = useToast();
+  const [emailSettings, setEmailSettings] = useState<EmailAutomationSettings | null>(() =>
+    (session ? session.role === 'SUPER_ADMIN' : (activeUsername || '').toLowerCase() === 'admin')
+      ? getLocalEmailAutomationSettings()
+      : null
+  );
+  const [emailDataset, setEmailDataset] = useState<CompiledDiscrepancyDataset | null>(null);
+  const [gmailConnected, setGmailConnected] = useState<boolean>(() => getGmailAuthStatus().hasValidToken);
+  const autoDispatchRef = useRef(false);
+
   const isAuthorizedForPencocokan = !isPetugasA5 && !isHelper;
+  const isAuthorizedForKapasitasRm = canAccessWarehouseCapacity(area, session, activeUsername);
 
   const getSafeActiveTab = (): TabKey => {
     if (activeTab === 'pencocokan' && !isAuthorizedForPencocokan) return 'stock';
+    if (activeTab === 'kapasitas_rm' && !isAuthorizedForKapasitasRm) return 'stock';
     if (activeTab === 'akurasi' && (isPetugasA5 || isHelper)) return 'stock';
     if (activeTab === 'pengepokan' && (isPetugasA5 || isHelper)) return 'stock';
     if (activeTab === 'doi_mp' && (isPetugasA5 || isHelper)) return 'stock';
     if (activeTab === 'whatsapp' && !isSuperAdminOrHq) return 'stock';
+    if (activeTab === 'email_automation' && !isStrictSuperAdmin) return 'stock';
     if (activeTab === 'mts' && ((area !== 'HQ' && area !== 'All Cabang') || isReadOnly || isPetugasA5 || isHelper)) return 'stock';
     if ((activeTab === 'produk' || activeTab === 'locator') && (isPetugasA5 || isHelper)) return 'stock';
     if (isHelper && ['input', 'input_rm', 'input_mfg', 'input_supplies'].includes(activeTab)) return 'stock';
     return activeTab;
   };
   const safeActiveTab = getSafeActiveTab();
+
+  // Global 10:00 WIB Gmail Automation Scheduler (Super Admin only)
+  useEffect(() => {
+    if (!isStrictSuperAdmin) return;
+
+    let isMounted = true;
+    const unsubAuth = initGmailAuth(
+      () => { if (isMounted) setGmailConnected(true); },
+      () => { if (isMounted) setGmailConnected(false); }
+    );
+
+    loadEmailAutomationSettings().then((loaded) => {
+      if (isMounted) setEmailSettings(loaded);
+    });
+
+    return () => {
+      isMounted = false;
+      unsubAuth();
+    };
+  }, [isStrictSuperAdmin]);
+
+  useEffect(() => {
+    if (!isStrictSuperAdmin || !emailSettings?.enabled) return;
+
+    const checkAndDispatch = async () => {
+      if (autoDispatchRef.current) return;
+      const st = getGmailAuthStatus();
+      setGmailConnected(st.hasValidToken);
+      if (!st.hasValidToken) return;
+
+      const jakarta = getJakartaNow();
+      if (emailSettings.lastAutoSentDate === jakarta.dateIso) return;
+
+      const targetMinutes = parseTimeToMinutes(emailSettings.sendTime || '10:00');
+      if (jakarta.minutesSinceMidnight < targetMinutes) return;
+
+      const accessToken = await getGmailAccessToken();
+      if (!accessToken) return;
+
+      autoDispatchRef.current = true;
+      try {
+        showToast(
+          `Jadwal ${emailSettings.sendTime || '10:00'} WIB tercapai — memproses & mengirim laporan selisih cabang via Gmail...`,
+          'info'
+        );
+        const compiled = await computeAllBranchDiscrepancies(jakarta.dateIso, true);
+        setEmailDataset(compiled);
+
+        const result = await dispatchEmailRules({
+          rules: emailSettings.rules,
+          dataset: compiled,
+          accessToken,
+          fromEmail: st.user?.email,
+          skipIfZeroVariance: emailSettings.skipIfZeroVariance,
+          triggerType: 'auto_10am',
+          sentBy: activeUsername || st.user?.email || 'Auto Scheduler',
+        });
+
+        const updatedSettings = await saveEmailAutomationSettings({
+          ...emailSettings,
+          lastAutoSentDate: jakarta.dateIso,
+          lastSentTimestamp: Date.now(),
+          updatedBy: activeUsername || 'Auto Scheduler',
+        });
+        setEmailSettings(updatedSettings);
+
+        showToast(
+          `Email otomatis 10:00 WIB selesai: ${result.sent} terkirim, ${result.skipped} dilewati, ${result.failed} gagal.`,
+          result.failed > 0 ? 'warning' : 'success'
+        );
+      } catch (err: any) {
+        console.error('Auto-dispatch 10:00 WIB error:', err);
+      } finally {
+        autoDispatchRef.current = false;
+      }
+    };
+
+    checkAndDispatch();
+    const interval = setInterval(checkAndDispatch, 30000);
+    return () => clearInterval(interval);
+  }, [isStrictSuperAdmin, emailSettings, activeUsername, showToast]);
 
   const isAuthorizedForDoiMp =
     !isPetugasA5 &&
@@ -201,8 +316,9 @@ const Dashboard = memo(function Dashboard({
     { id: 'cek_stock' as TabKey, label: 'Cek Stock', icon: Package, badge: null, badgeColor: '' },
     ...(isAuthorizedForDoiMp ? [{ id: 'doi_mp' as TabKey, label: 'DOI MP', icon: TrendingUp, badge: null, badgeColor: '' }] : []),
     ...(isAuthorizedForPengepokan ? [{ id: 'pengepokan' as TabKey, label: 'Pengepokan', icon: Box, badge: null, badgeColor: '' }] : []),
+    ...(isAuthorizedForKapasitasRm ? [{ id: 'kapasitas_rm' as TabKey, label: 'Kapasitas Gudang RM', icon: Warehouse, badge: 'RM', badgeColor: 'bg-sky-500/20 text-sky-300' }] : []),
     ...(((area === 'HQ' || area === 'All Cabang') && !isReadOnly && !isPetugasA5 && !isHelper) ? [{ id: 'mts' as TabKey, label: 'Data MTS (ERP)', icon: FileSpreadsheet, badge: 'ERP', badgeColor: 'bg-violet-500/20 text-violet-300' }] : []),
-  ], [area, isAuthorizedForDoiMp, isAuthorizedForPencocokan, isAuthorizedForPengepokan, isHelper, isPetugasA5, isReadOnly]);
+  ], [area, isAuthorizedForDoiMp, isAuthorizedForKapasitasRm, isAuthorizedForPencocokan, isAuthorizedForPengepokan, isHelper, isPetugasA5, isReadOnly]);
 
   // Group 3: Data Pergerakan
   const pergerakanTabs = useMemo(() => {
@@ -233,9 +349,14 @@ const Dashboard = memo(function Dashboard({
       ...auditTabs,
       ...pergerakanTabs,
       ...masterTabs,
-      ...(isSuperAdminOrHq ? [{ id: 'whatsapp' as TabKey, label: 'WhatsApp Console', icon: MessageSquare, badge: 'BOT', badgeColor: 'bg-emerald-500/20 text-emerald-300' }] : [])
+      ...(isStrictSuperAdmin
+        ? [{ id: 'email_automation' as TabKey, label: 'Email Otomatis (Gmail)', icon: Mail, badge: '10:00', badgeColor: 'bg-cyan-500/20 text-cyan-300' }]
+        : []),
+      ...(isSuperAdminOrHq
+        ? [{ id: 'whatsapp' as TabKey, label: 'WhatsApp Console', icon: MessageSquare, badge: 'BOT', badgeColor: 'bg-emerald-500/20 text-emerald-300' }]
+        : []),
     ];
-  }, [executiveTabs, auditTabs, pergerakanTabs, masterTabs, isSuperAdminOrHq]);
+  }, [executiveTabs, auditTabs, pergerakanTabs, masterTabs, isStrictSuperAdmin, isSuperAdminOrHq]);
 
   const activeTabMeta = useMemo(() => {
     return allNavTabs.find((t) => t.id === safeActiveTab) || {
@@ -505,6 +626,34 @@ const Dashboard = memo(function Dashboard({
                     <div className="sidebar-section-title">
                       <span>Integrasi & Dukungan</span>
                     </div>
+                    {isStrictSuperAdmin && (
+                      <button
+                        onClick={() => handleTabChange('email_automation')}
+                        className={cn(
+                          'nav-item sidebar-nav-item-glass',
+                          safeActiveTab === 'email_automation'
+                            ? 'nav-item-active sidebar-nav-item-glass-active active'
+                            : 'nav-item-idle sidebar-nav-item-glass-idle idle'
+                        )}
+                        title="Email Otomatis (Gmail)"
+                      >
+                        <div className="nav-item-icon-wrap">
+                          <Mail className="w-4 h-4 text-cyan-400" />
+                        </div>
+                        <span className="nav-item-text">Email Otomatis (Gmail)</span>
+                        <span
+                          className={cn(
+                            'nav-item-badge',
+                            emailSettings?.enabled
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-slate-600/40 text-slate-300'
+                          )}
+                        >
+                          {emailSettings?.enabled ? (emailSettings?.sendTime || '10:00') : 'OFF'}
+                        </span>
+                      </button>
+                    )}
+
                     {isSuperAdminOrHq && (
                       <button
                         onClick={() => handleTabChange('whatsapp')}
@@ -734,6 +883,28 @@ const Dashboard = memo(function Dashboard({
 
           {/* Main Content Viewport */}
           <main className="app-main">
+          {isStrictSuperAdmin &&
+            emailSettings?.enabled &&
+            !gmailConnected &&
+            safeActiveTab !== 'email_automation' &&
+            emailSettings.lastAutoSentDate !== getJakartaNow().dateIso &&
+            getJakartaNow().minutesSinceMidnight >= parseTimeToMinutes(emailSettings.sendTime || '10:00') && (
+              <div className="mx-4 mt-3 px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 flex flex-wrap items-center justify-between gap-2 text-xs shadow-xs">
+                <div className="flex items-center gap-2 font-semibold">
+                  <Mail className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Jadwal Email Otomatis <strong>{emailSettings.sendTime || '10:00'} WIB</strong> siap dijalankan — hubungkan akun Gmail Anda untuk mengirim laporan selisih hari ini.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleTabChange('email_automation')}
+                  className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+                >
+                  Buka Email Otomatis
+                </button>
+              </div>
+            )}
           <div className="app-content">
             <div className={cn(safeActiveTab !== 'stock' && 'hidden')}>
               {visitedTabs.has('stock') && (
@@ -867,6 +1038,23 @@ const Dashboard = memo(function Dashboard({
                   }
                 >
                   <MtsData />
+                </Suspense>
+              )}
+            </div>
+            <div className={cn(safeActiveTab !== 'kapasitas_rm' && 'hidden')}>
+              {visitedTabs.has('kapasitas_rm') && (
+                <Suspense
+                  fallback={
+                    <div className="p-8 flex justify-center">
+                      <Loader2 className="w-8 h-8 animate-spin text-blue-500" />
+                    </div>
+                  }
+                >
+                  <KapasitasGudangRM
+                    area={area}
+                    activeUsername={activeUsername}
+                    session={session}
+                  />
                 </Suspense>
               )}
             </div>
@@ -1024,6 +1212,27 @@ const Dashboard = memo(function Dashboard({
                 </Suspense>
               )}
             </div>
+            {isStrictSuperAdmin && (
+              <div className={cn(safeActiveTab !== 'email_automation' && 'hidden')}>
+                {visitedTabs.has('email_automation') && (
+                  <Suspense
+                    fallback={
+                      <div className="p-8 flex justify-center">
+                        <Loader2 className="w-8 h-8 animate-spin text-indigo-500" />
+                      </div>
+                    }
+                  >
+                    <EmailAutomationConsole
+                      activeUsername={activeUsername}
+                      externalSettings={emailSettings}
+                      onSettingsUpdated={setEmailSettings}
+                      externalDataset={emailDataset}
+                      onDatasetUpdated={setEmailDataset}
+                    />
+                  </Suspense>
+                )}
+              </div>
+            )}
           </div>
         </main>
       </div>

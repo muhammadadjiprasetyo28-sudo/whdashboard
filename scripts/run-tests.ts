@@ -1,7 +1,13 @@
 import { parseToIsoDate, formatToDDMMYYYY, displayTanggalIndonesian } from '../src/lib/dateUtils';
 import { parseMtsQuantity, getSmartQuantity } from '../src/lib/numberUtils';
 import { AREAS, isValidArea, getGasUrlForArea } from '../src/config/areas';
-import { computeUserPermissions, type UserRole } from '../src/config/permissions';
+import { computeUserPermissions, type UserRole, type UserSession } from '../src/config/permissions';
+import {
+  RM_WAREHOUSE_DEFINITIONS,
+  canEditWarehouseCapacity,
+  canAccessWarehouseCapacity,
+  getRmWarehouseById,
+} from '../src/config/warehouseCapacity';
 
 let passedTests = 0;
 let failedTests = 0;
@@ -130,6 +136,49 @@ assert(isValidArea('NonExistentCity') === false, 'NonExistentCity is invalid are
 assert(AREAS.length === 12, 'Total areas equals 12 (11 branches + All Cabang)');
 assert(getGasUrlForArea('Jakarta').startsWith('https://script.google.com/'), 'Jakarta has valid GAS URL');
 assert(getGasUrlForArea('All Cabang') === 'HQ', 'All Cabang returns HQ marker');
+
+// ----------------------------------------------------
+// TEST GROUP 5: RM Warehouse Capacity Definitions & RBAC
+// ----------------------------------------------------
+console.log('\n--- 5. Testing RM Warehouse Capacity Mapping & Access Control ---');
+
+assert(RM_WAREHOUSE_DEFINITIONS.length === 9, 'Total configured RM warehouses = 9 (5 JKT + 2 KRW + 2 SMG)');
+assert(
+  getRmWarehouseById('jakarta_a1')?.locators.join(',') === 'AMT-JKT A1,PID-JKT A1,LIT-JKT A1,AMT-JKT',
+  'Jakarta Gudang A1 locators match exact spec'
+);
+assert(
+  getRmWarehouseById('jakarta_e2')?.locators.join(',') === 'LIT-JKT E2 BS',
+  'Jakarta Gudang E2 locator matches LIT-JKT E2 BS'
+);
+assert(
+  getRmWarehouseById('karawang_b1')?.locators.join(',') === 'AMT-KRW B1 BS,PRK-KRW B1',
+  'Karawang Gudang B1 locators match exact spec'
+);
+assert(
+  getRmWarehouseById('semarang_a1')?.locators.join(',') === 'AMT-SMG,AMT-SMG A1,PRS-SMG A61 BS',
+  'Semarang Gudang A1 locators match exact spec'
+);
+
+const mkSession = (role: UserRole, allowedArea: string): UserSession => ({
+  username: role.toLowerCase(),
+  role,
+  allowedArea,
+  label: role,
+  readonly: role === 'MP' || role === 'PPIC',
+  avatarKicker: role.slice(0, 2),
+  permissions: computeUserPermissions(role, allowedArea, role === 'MP' || role === 'PPIC'),
+});
+
+assert(canEditWarehouseCapacity(mkSession('SUPER_ADMIN', 'ALL')) === true, 'Super Admin can edit warehouse capacity');
+assert(canEditWarehouseCapacity(mkSession('HQ', 'All Cabang')) === true, 'HQ Admin can edit warehouse capacity');
+assert(canEditWarehouseCapacity(mkSession('ADMIN_AREA', 'Jakarta')) === false, 'Jakarta Admin cannot edit warehouse capacity');
+assert(canEditWarehouseCapacity(mkSession('ADMIN_C3', 'ALL')) === false, 'Admin C3 cannot edit warehouse capacity');
+assert(canEditWarehouseCapacity(mkSession('MP', 'All Cabang')) === false, 'MP cannot edit warehouse capacity');
+
+assert(canAccessWarehouseCapacity('Jakarta', mkSession('ADMIN_AREA', 'Jakarta')) === true, 'Jakarta Admin can view RM capacity');
+assert(canAccessWarehouseCapacity('Surabaya', mkSession('ADMIN_AREA', 'Surabaya')) === false, 'Surabaya Admin does not see JKT/KRW/SMG RM capacity');
+assert(canAccessWarehouseCapacity('All Cabang', mkSession('MP', 'All Cabang')) === true, 'MP can view RM capacity');
 
 // ----------------------------------------------------
 // SUMMARY

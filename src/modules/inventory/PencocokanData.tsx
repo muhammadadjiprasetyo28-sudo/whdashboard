@@ -12,16 +12,51 @@ function cn(...classes: any[]) {
   return classes.filter(Boolean).join(' ');
 }
 
-// Helper to format values with optional UOM aware precision (e.g., minimum 2 decimals for Kg)
-function formatValue(num: number, uom?: string) {
-  if (num === null || num === undefined) return '0';
-  const uomLower = uom ? uom.toLowerCase().trim() : '';
-  const isKg = uomLower.includes('kg') || uomLower.includes('kilo');
+// Helper to format values matching Sheet MTS (consistently 2 decimal digits like 0,00, 2,00, 3.335,00)
+function formatValue(num: number, _uom?: string) {
+  if (num === null || num === undefined || isNaN(num)) return '0,00';
   
   return num.toLocaleString('id-ID', {
-    minimumFractionDigits: isKg ? 2 : 0,
+    minimumFractionDigits: 2,
     maximumFractionDigits: 3
   });
+}
+
+export function parseBranchQty(val: any): number {
+  if (val === null || val === undefined) return 0;
+  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  let s = String(val).trim().replace(/^"|"$/g, '').trim();
+  if (!s) return 0;
+
+  // 1. Both comma and dot present
+  const lastDot = s.lastIndexOf('.');
+  const lastComma = s.lastIndexOf(',');
+  if (lastComma > -1 && lastDot > -1) {
+    let clean = s;
+    if (lastComma > lastDot) {
+      clean = clean.replace(/\./g, '').replace(/,/g, '.');
+    } else {
+      clean = clean.replace(/,/g, '');
+    }
+    return parseFloat(clean) || 0;
+  }
+
+  // 2. Multiple dots (e.g. 1.000.000)
+  if ((s.match(/\./g) || []).length > 1) {
+    return parseFloat(s.replace(/\./g, '')) || 0;
+  }
+  // 3. Multiple commas (e.g. 1,000,000)
+  if ((s.match(/,/g) || []).length > 1) {
+    return parseFloat(s.replace(/,/g, '')) || 0;
+  }
+
+  // 4. Comma decimal (e.g. 8,88 or 437,6)
+  if (s.includes(',')) {
+    return parseFloat(s.replace(/\./g, '').replace(',', '.')) || 0;
+  }
+
+  // 5. Standard float or integer (e.g. 2.00, 100.00, 15, 0.00)
+  return parseFloat(s.replace(/[^0-9.-]/g, '')) || 0;
 }
 
 export interface MtsEntry {
@@ -260,6 +295,7 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
   const [productsMap, setProductsMap] = useState<Map<string, { nama: string; satuan: string }>>(new Map());
   const [locatorsMap, setLocatorsMap] = useState<Map<string, { nama: string; whType: string; area: string }>>(new Map());
   const [mtsLookupMap, setMtsLookupMap] = useState<Map<string, MtsEntry>>(new Map());
+  const [mtsSyncInfo, setMtsSyncInfo] = useState<{ pulledAt?: string; periode?: string; rowCount: number; error?: string } | null>(null);
   
   // Daily, Monthly, and Week Reconciliation configuration
   const [reconType, setReconType] = useState<'daily' | 'monthly' | 'week'>('daily');
@@ -384,11 +420,14 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
     try {
       setLoading(true);
       
-      const csvUrl = `/api/stock-summary?t=${Date.now()}`;
       const mtsMap = new Map<string, MtsEntry>();
       
       try {
-        const dataMts = await fetchAndParseCSV<string[]>('/api/stock-summary', false, 'https://docs.google.com/spreadsheets/d/e/2PACX-1vSbvA_5FOxi2-nkfz8iJbptOhDfBCLM5LnTwrVLeJ4pf1hlGjSBywsTXQYYtEjuo0DY2M63wcJmc0tP/pub?gid=263347272&single=true&output=csv');
+        const dataMts = await fetchAndParseCSV<string[]>(
+          '/api/stock-summary',
+          true,
+          'https://docs.google.com/spreadsheets/d/e/2PACX-1vSbvA_5FOxi2-nkfz8iJbptOhDfBCLM5LnTwrVLeJ4pf1hlGjSBywsTXQYYtEjuo0DY2M63wcJmc0tP/pub?gid=263347272&single=true&output=csv&hl=id'
+        );
           
           if (dataMts.length > 0) {
             let headerIndex = 0;
@@ -401,6 +440,13 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
             }
             const rawHeaders = dataMts[headerIndex] || [];
             const cleanedHeaders = rawHeaders.map(h => String(h).trim());
+
+            // Extract metadata from Sheet MTS header/title rows
+            const pulledHeader = cleanedHeaders.find(h => h.toLowerCase().includes('terakhir ditarik'));
+            const pulledAt = pulledHeader ? pulledHeader.replace(/terakhir ditarik\s*:\s*/i, '').trim() : undefined;
+            const flatTopRows = dataMts.slice(0, headerIndex).flat().map(v => String(v || '').trim()).filter(Boolean);
+            const periodeIdx = flatTopRows.findIndex(v => v.toLowerCase().includes('periode'));
+            const periode = periodeIdx !== -1 && flatTopRows[periodeIdx + 1] ? flatTopRows[periodeIdx + 1] : undefined;
 
             const colLoc = cleanedHeaders.findIndex(h => h.toLowerCase().includes('locator'));
             const colWhGroup = cleanedHeaders.findIndex(h => h.toLowerCase() === 'wh group' || h.toLowerCase().includes('group'));
@@ -425,10 +471,14 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
               const locCandidates = [loc, whGroup].filter(Boolean);
               locCandidates.forEach(l => {
                 if (sku) {
+                  const skuNoSpace = sku.replace(/\s+/g, '');
                   mtsMap.set(`${l}_${sku}`, entry);
                   mtsMap.set(`${sku}_${l}`, entry);
+                  mtsMap.set(`${l}_${skuNoSpace}`, entry);
+                  mtsMap.set(`${skuNoSpace}_${l}`, entry);
                   if (rowArea) {
                     mtsMap.set(`${rowArea}_${l}_${sku}`, entry);
+                    mtsMap.set(`${rowArea}_${l}_${skuNoSpace}`, entry);
                   }
                 }
                 if (name) {
@@ -440,9 +490,18 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
                 }
               });
             });
+
+            setMtsSyncInfo({
+              pulledAt,
+              periode,
+              rowCount: mtsRows.length,
+            });
+          } else {
+            setMtsSyncInfo({ rowCount: 0, error: 'Data CSV MTS kosong' });
           }
-      } catch (err) {
+      } catch (err: any) {
         console.error('Failed to pre-fetch MTS database in reconciliation page:', err);
+        setMtsSyncInfo({ rowCount: 0, error: err?.message || 'Gagal mengambil data MTS' });
       }
       setMtsLookupMap(mtsMap);
 
@@ -472,9 +531,7 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
             pCode = reversePMap.get(pName.toUpperCase()) || pName;
           }
 
-          const qtyStr = String(r[2] || '0').replace(',', '.');
-          let qty = parseFloat(qtyStr) || 0;
-          if (isNaN(qty)) qty = 0;
+          const qty = parseBranchQty(r[2]);
 
           let fromLocator = String(r[5] || '').trim();
           let toLocator = String(r[6] || '').trim();
@@ -1764,14 +1821,31 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
             </div>
             <div className="text-xs text-slate-400 mt-1">Butuh pemeriksaan unit/mutasi</div>
           </div>
-          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm border-l-4 border-l-sky-500">
-            <div className="text-xs font-semibold text-sky-600 uppercase font-bold">Status Data</div>
-            <div className="text-xl font-bold text-sky-700 mt-1 flex items-center gap-1.5">
-              <Info className="w-5 h-5 text-sky-500" />
-              {activeSavedSession ? 'ARSIP TERKUNCI' : 'MTS LIVE FEED'}
+          <div className={cn(
+            "bg-white border border-slate-200 rounded-xl p-4 shadow-sm border-l-4",
+            mtsSyncInfo?.error ? "border-l-rose-500" : "border-l-sky-500"
+          )}>
+            <div className={cn(
+              "text-xs font-semibold uppercase font-bold",
+              mtsSyncInfo?.error ? "text-rose-600" : "text-sky-600"
+            )}>Status Data</div>
+            <div className={cn(
+              "text-xl font-bold mt-1 flex items-center gap-1.5",
+              mtsSyncInfo?.error ? "text-rose-700" : "text-sky-700"
+            )}>
+              <Info className={cn("w-5 h-5", mtsSyncInfo?.error ? "text-rose-500" : "text-sky-500")} />
+              {activeSavedSession ? 'ARSIP TERKUNCI' : mtsSyncInfo?.error ? 'MTS GAGAL MUAT' : 'MTS LIVE FEED'}
             </div>
-            <div className="text-xs text-slate-400 mt-1">
-              {activeSavedSession ? 'Snapshot statis tersimpan' : 'Sistem sinkronisasi waktu riil'}
+            <div className="text-xs text-slate-500 mt-1 truncate" title={mtsSyncInfo?.pulledAt ? `Tarikan MTS: ${mtsSyncInfo.pulledAt}` : undefined}>
+              {activeSavedSession
+                ? 'Snapshot statis tersimpan'
+                : mtsSyncInfo?.error
+                ? mtsSyncInfo.error
+                : mtsSyncInfo?.pulledAt
+                ? `Update Sheet: ${mtsSyncInfo.pulledAt}`
+                : mtsSyncInfo?.periode
+                ? `Periode: ${mtsSyncInfo.periode}`
+                : 'Sistem sinkronisasi waktu riil'}
             </div>
           </div>
         </div>
@@ -2348,7 +2422,7 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
                           item.status === 'SELISIH' ? (item.selisih > 0 ? "text-blue-600" : "text-rose-600") : ""
                         }`
                       }>
-                        {item.selisih === 0 ? '0' : (item.selisih > 0 ? `+${formatValue(item.selisih, item.uom)}` : formatValue(item.selisih, item.uom))}
+                        {Math.abs(item.selisih) < 0.0001 ? formatValue(0, item.uom) : (item.selisih > 0 ? `+${formatValue(item.selisih, item.uom)}` : formatValue(item.selisih, item.uom))}
                       </td>
 
                       {/* Status */}
@@ -2436,10 +2510,10 @@ function PencocokanData({ spreadsheetId, area }: { spreadsheetId: string; area: 
 
                         <td className={
                           `px-3 py-3 text-right text-xs font-extrabold font-mono ${
-                            displayedTotals.selisih === 0 ? "text-emerald-700" : "text-rose-700"
+                            Math.abs(displayedTotals.selisih) < 0.0001 ? "text-emerald-700" : (displayedTotals.selisih > 0 ? "text-blue-700" : "text-rose-700")
                           }`
                         }>
-                          {displayedTotals.selisih === 0 ? '0' : formatValue(displayedTotals.selisih)}
+                          {Math.abs(displayedTotals.selisih) < 0.0001 ? formatValue(0) : (displayedTotals.selisih > 0 ? `+${formatValue(displayedTotals.selisih)}` : formatValue(displayedTotals.selisih))}
                         </td>
 
                         <td className="px-3 py-3 text-center text-slate-400 font-normal text-xs italic">

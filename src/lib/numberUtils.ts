@@ -131,3 +131,83 @@ export function formatNumberIndo(val: number | null | undefined, decimals = 0): 
     maximumFractionDigits: decimals
   }).format(val);
 }
+
+/**
+ * Standardize numeric parsing for Branch Input sheets (INPUT, INPUT RM, INPUT MFG, INPUT SUPPLIES).
+ * Harmonizes with Sheet MTS by parsing both 2-decimal floats ("2.00", "100.00"), Indonesian comma-decimals ("12,50"),
+ * and thousand separators ("3,335.00" or "1.000,00").
+ */
+export function parseBranchQuantity(val: any): number {
+  if (val === null || val === undefined || val === '') return 0;
+  if (typeof val === 'number') return isNaN(val) ? 0 : val;
+  let s = String(val).trim().replace(/^"|"$/g, '').trim();
+  if (!s || s === '-' || s === '#N/A' || s === 'NaN') return 0;
+
+  // 1. Multiple dots: thousand separators e.g. "2.837.100"
+  if ((s.match(/\./g) || []).length > 1) {
+    return parseFloat(s.replace(/\./g, '').replace(/,/g, '.')) || 0;
+  }
+
+  // 2. Both comma and dot present
+  const lastDot = s.lastIndexOf('.');
+  const lastComma = s.lastIndexOf(',');
+  if (lastComma > -1 && lastDot > -1) {
+    if (lastComma > lastDot) {
+      // Indonesian format: "1.234,56"
+      return parseFloat(s.replace(/\./g, '').replace(',', '.')) || 0;
+    } else {
+      // US standard format: "1,234.56" or "3,335.00"
+      return parseFloat(s.replace(/,/g, '')) || 0;
+    }
+  }
+
+  // 3. Only comma: e.g. "12,50", "8,88"
+  if (s.includes(',')) {
+    return parseFloat(s.replace(',', '.')) || 0;
+  }
+
+  // 4. Dot ending in three zeros or ambiguous thousand dot
+  if (s.endsWith('.000')) {
+    // If integer part <= 3, e.g. "1.000" or "13.000"
+    const base = parseFloat(s.slice(0, -4)) || 0;
+    return base * 1000;
+  }
+
+  // 5. Standard float: e.g. "2.00", "5.00", "8.88", "100.00", "15"
+  const parsed = parseFloat(s);
+  return isNaN(parsed) ? 0 : parsed;
+}
+
+/**
+ * Formats quantities strictly matching Sheet MTS standard (2 decimal places + thousand separators).
+ * E.g., 0 -> "0,00", 2 -> "2,00", 3335 -> "3.335,00", 61367 -> "61.367,00".
+ * If value contains 3 decimal precision (e.g. 0.125), it preserves up to 3 decimals.
+ */
+export function formatMtsQuantity(val: number | null | undefined, forceTwoDecimals = true): string {
+  if (val === null || val === undefined || isNaN(val)) return '0,00';
+  return Number(val).toLocaleString('id-ID', {
+    minimumFractionDigits: forceTwoDecimals ? 2 : 0,
+    maximumFractionDigits: 3
+  });
+}
+
+/**
+ * Formats reconciliation difference (selisih) matching Sheet MTS format.
+ * E.g. 0 -> "0,00", 2 -> "+2,00", -5 -> "-5,00".
+ */
+export function formatMtsDiff(diff: number | null | undefined): string {
+  if (diff === null || diff === undefined || isNaN(diff) || Math.abs(diff) < 0.0001) {
+    return '0,00';
+  }
+  const formatted = formatMtsQuantity(Math.abs(diff), true);
+  return diff > 0 ? `+${formatted}` : `-${formatted}`;
+}
+
+/**
+ * Clean 2-decimal rounded number for XLSX Excel exports.
+ */
+export function formatMtsExcelNumber(val: number | null | undefined): number {
+  if (val === null || val === undefined || isNaN(val)) return 0;
+  return Math.round(Number(val) * 100) / 100;
+}
+

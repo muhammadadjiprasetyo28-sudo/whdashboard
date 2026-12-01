@@ -194,6 +194,63 @@
         "satuan": { "type": "string" },
         "rphMap": { "type": "object" }
       }
+    },
+    "EmailAutomationSetting": {
+      "title": "Email Automation Setting",
+      "description": "Scheduled 10:00 WIB Gmail discrepancy notification rules and settings",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "sendTime": { "type": "string", "maxLength": 10 },
+        "timezone": { "type": "string", "maxLength": 50 },
+        "skipIfZeroVariance": { "type": "boolean" },
+        "lastAutoSentDate": { "type": "string", "maxLength": 20 },
+        "lastSentTimestamp": { "type": "number" },
+        "rules": { "type": "array" },
+        "updatedAt": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["enabled", "sendTime", "timezone", "rules", "updatedAt"]
+    },
+    "EmailDeliveryLog": {
+      "title": "Email Delivery Log",
+      "description": "Audit log of automated and manual discrepancy emails sent via Gmail",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "number" },
+        "dateStr": { "type": "string", "maxLength": 20 },
+        "ruleId": { "type": "string", "maxLength": 100 },
+        "ruleLabel": { "type": "string", "maxLength": 150 },
+        "scopeType": { "type": "string", "enum": ["branch", "category"] },
+        "targetScope": { "type": "string", "maxLength": 100 },
+        "recipients": { "type": "array" },
+        "discrepancyCount": { "type": "number" },
+        "status": { "type": "string", "enum": ["sent", "skipped", "error"] },
+        "messageId": { "type": "string", "maxLength": 200 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "sentBy": { "type": "string", "maxLength": 120 },
+        "triggerType": { "type": "string", "enum": ["auto_10am", "manual"] }
+      },
+      "required": ["id", "timestamp", "dateStr", "ruleId", "ruleLabel", "scopeType", "targetScope", "recipients", "discrepancyCount", "status", "triggerType"]
+    },
+    "RmWarehouseCapacity": {
+      "title": "Raw Material Warehouse Capacity",
+      "description": "Configured capacity limits for Raw Material warehouses in Jakarta, Karawang, and Semarang (editable only by Super Admin and HQ Admin)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "branch": { "type": "string", "enum": ["Jakarta", "Karawang", "Semarang"] },
+        "warehouseCode": { "type": "string", "enum": ["A1", "A2", "B1", "B2", "E2"] },
+        "warehouseName": { "type": "string", "maxLength": 50 },
+        "capacity": { "type": "number" },
+        "unit": { "type": "string", "enum": ["Kg", "Ton", "Qty"] },
+        "notes": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 100 },
+        "updatedByRole": { "type": "string", "enum": ["SUPER_ADMIN", "HQ"] }
+      },
+      "required": ["id", "branch", "warehouseCode", "warehouseName", "capacity", "unit", "updatedAt", "updatedBy", "updatedByRole"]
     }
   },
   "firestore": {
@@ -224,6 +281,18 @@
     "master_produk_overrides/{pCode}": {
       "schema": "ProductOverride",
       "description": "Collection storing master product metadata overrides"
+    },
+    "email_automation_settings/{settingId}": {
+      "schema": "EmailAutomationSetting",
+      "description": "Collection storing daily 10:00 WIB Gmail notification schedules and branch/category recipients"
+    },
+    "email_delivery_logs/{logId}": {
+      "schema": "EmailDeliveryLog",
+      "description": "Collection storing immutable Gmail delivery logs for stock discrepancy reports"
+    },
+    "rm_warehouse_capacities/{capacityId}": {
+      "schema": "RmWarehouseCapacity",
+      "description": "Collection storing Raw Material warehouse capacity limits for Jakarta, Karawang, and Semarang"
     }
   }
 }

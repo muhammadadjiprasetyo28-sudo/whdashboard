@@ -727,21 +727,32 @@ async function startServer() {
   app.post("/api/sheets", handleSheetsProxy);
   app.get("/api/sheets", handleSheetsProxy);
 
-  // Helper to fetch CSV with timeout and retry to handle Google Sheets network socket resets
+  // Helper to fetch CSV with timeout, cache-busting, and retry to handle Google Sheets network socket resets
   async function fetchCsvWithRetry(csvUrl: string, maxRetries = 3): Promise<string> {
     let lastErr: any;
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
-        const response = await fetch(csvUrl, {
+        const bustedUrl = csvUrl.includes('?')
+          ? `${csvUrl}&_t=${Date.now()}`
+          : `${csvUrl}?_t=${Date.now()}`;
+        const response = await fetch(bustedUrl, {
+          cache: "no-store",
           signal: AbortSignal.timeout(35000),
           headers: {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
             "Accept": "text/csv,application/csv,text/plain,*/*",
-            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
+            "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Cache-Control": "no-cache, no-store",
+            "Pragma": "no-cache"
           }
         });
         if (response.ok) {
-          return await response.text();
+          const text = await response.text();
+          const trimmed = text.trim();
+          if (!trimmed || /^(<!doctype\s+html|<html[\s>])/i.test(trimmed)) {
+            throw new Error("Respon Google Sheets kosong atau berupa HTML");
+          }
+          return text;
         }
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
       } catch (err: any) {
@@ -754,17 +765,21 @@ async function startServer() {
     throw lastErr;
   }
 
-  // Cache MTS data in memory for 10 minutes (600,000 ms)
+  // Short-lived fallback cache (30s) when called without explicit ?t= cache-buster
   let cachedMts: string | null = null;
   let cacheTime = 0;
 
   // API Route to proxy the MTS CSV
   app.get("/api/stock-summary", async (req, res) => {
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
     try {
       const now = Date.now();
       const forceRefresh = !!req.query.t;
-      if (!forceRefresh && cachedMts && now - cacheTime < 600000) {
-        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      if (!forceRefresh && cachedMts && now - cacheTime < 30000) {
         return res.send(cachedMts);
       }
 
@@ -774,15 +789,13 @@ async function startServer() {
       cachedMts = data;
       cacheTime = now;
 
-      res.setHeader("Content-Type", "text/csv; charset=utf-8");
-      res.send(data);
+      return res.send(data);
     } catch (err: any) {
       console.warn("Soft error in /api/stock-summary proxy:", err.message || err);
-      res.setHeader("Content-Type", "text/csv; charset=utf-8");
       if (cachedMts) {
         return res.send(cachedMts);
       }
-      return res.send("");
+      return res.status(502).send("");
     }
   });
 
